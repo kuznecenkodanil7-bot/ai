@@ -1,12 +1,4 @@
-pluginManagement {
-    repositories {
-        maven {
-            name = "Fabric"
-            url = "https://maven.fabricmc.net/"
-        }
-        mavenCentral()
-        gradlePluginPortal()
-    }
-}
+package ru.wqkcpf.minecraftai.ai;
 
-rootProject.name = "minecraft-ai-keybind"
+public record AiChatMessage(String role, String content) {
+}

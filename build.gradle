@@ -1,36 +1,237 @@
-plugins {
-    id 'fabric-loom' version "${loom_version}"
-    id 'maven-publish'
-}
+package ru.wqkcpf.minecraftai.screen;
 
-version = project.mod_version
-group = project.maven_group
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.client.input.KeyInput;
+import net.minecraft.text.Text;
+import ru.wqkcpf.minecraftai.ai.AiChatMessage;
+import ru.wqkcpf.minecraftai.ai.GameContextBuilder;
+import ru.wqkcpf.minecraftai.ai.OpenAiCompatibleClient;
+import ru.wqkcpf.minecraftai.config.MinecraftAiConfig;
 
-base {
-    archivesName = project.archives_base_name
-}
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
-dependencies {
-    minecraft "com.mojang:minecraft:${project.minecraft_version}"
-    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-}
+public final class AiAssistantScreen extends Screen {
+    private final List<String> chatLines = new ArrayList<>();
+    private final List<AiChatMessage> history = new ArrayList<>();
+    private final OpenAiCompatibleClient aiClient = new OpenAiCompatibleClient();
 
-processResources {
-    inputs.property "version", project.version
+    private TextFieldWidget inputField;
+    private MinecraftAiConfig config;
+    private boolean waitingForAi;
 
-    filesMatching("fabric.mod.json") {
-        expand "version": inputs.properties.version
+    private int panelX;
+    private int panelY;
+    private int panelWidth;
+    private int panelHeight;
+
+    public AiAssistantScreen() {
+        super(Text.translatable("screen.minecraft_ai.title"));
+        reloadConfig(false);
+        addChatBlock("AI", "Привет. Это уже настоящий AI-клиент: он отправляет твои сообщения на OpenAI-compatible API из config/minecraft_ai.json.");
+        addChatBlock("AI", "Если ключ ещё не вставлен, открой config/minecraft_ai.json, заполни apiKey и нажми Reload config в этом окне.");
     }
-}
 
-java {
-    sourceCompatibility = JavaVersion.VERSION_21
-    targetCompatibility = JavaVersion.VERSION_21
-    withSourcesJar()
-}
+    @Override
+    protected void init() {
+        panelWidth = Math.min(520, Math.max(300, this.width - 40));
+        panelHeight = Math.min(310, Math.max(220, this.height - 40));
+        panelX = (this.width - panelWidth) / 2;
+        panelY = (this.height - panelHeight) / 2;
 
-tasks.withType(JavaCompile).configureEach {
-    it.options.release = 21
+        inputField = new TextFieldWidget(
+                this.textRenderer,
+                panelX + 14,
+                panelY + panelHeight - 36,
+                panelWidth - 192,
+                20,
+                Text.translatable("screen.minecraft_ai.input")
+        );
+        inputField.setMaxLength(700);
+        inputField.setPlaceholder(Text.translatable("screen.minecraft_ai.input"));
+        inputField.setText("");
+        this.addDrawableChild(inputField);
+        this.setInitialFocus(inputField);
+
+        this.addDrawableChild(ButtonWidget.builder(Text.translatable("screen.minecraft_ai.send"), button -> submitQuestion())
+                .dimensions(panelX + panelWidth - 172, panelY + panelHeight - 36, 70, 20)
+                .build());
+
+        this.addDrawableChild(ButtonWidget.builder(Text.translatable("screen.minecraft_ai.reload"), button -> reloadConfig(true))
+                .dimensions(panelX + panelWidth - 96, panelY + panelHeight - 36, 82, 20)
+                .build());
+    }
+
+    @Override
+    public void render(DrawContext context, int mouseX, int mouseY, float deltaTicks) {
+        this.renderBackground(context, mouseX, mouseY, deltaTicks);
+
+        context.fill(panelX, panelY, panelX + panelWidth, panelY + panelHeight, 0xDD101010);
+        context.drawStrokedRectangle(panelX, panelY, panelWidth, panelHeight, 0xFF52FF7A);
+        context.fill(panelX, panelY, panelX + panelWidth, panelY + 30, 0xEE171717);
+
+        context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, panelY + 10, 0xFFFFFFFF);
+        context.drawTextWithShadow(this.textRenderer, "Esc — закрыть | . — открыть | Key Bind меняется в Controls", panelX + 14, panelY + 38, 0xFFBFBFBF);
+
+        int y = panelY + 56;
+        int maxLines = Math.max(1, (panelHeight - 102) / 11);
+        int start = Math.max(0, chatLines.size() - maxLines);
+
+        for (int i = start; i < chatLines.size(); i++) {
+            String line = trimToWidth(chatLines.get(i), panelWidth - 28);
+            int color = line.startsWith("You:") ? 0xFF9BD3FF : 0xFFEFEFEF;
+            if (line.startsWith("System:")) {
+                color = 0xFFFFD37A;
+            }
+            if (line.startsWith("AI:")) {
+                color = 0xFFB8FFCA;
+            }
+            context.drawTextWithShadow(this.textRenderer, line, panelX + 14, y, color);
+            y += 11;
+        }
+
+        super.render(context, mouseX, mouseY, deltaTicks);
+    }
+
+    @Override
+    public boolean keyPressed(KeyInput input) {
+        if (input.isEnter()) {
+            submitQuestion();
+            return true;
+        }
+
+        return super.keyPressed(input);
+    }
+
+    @Override
+    public boolean shouldPause() {
+        return false;
+    }
+
+    private void submitQuestion() {
+        if (inputField == null) {
+            return;
+        }
+
+        if (waitingForAi) {
+            addChatBlock("System", "Подожди ответ на прошлый запрос. Спамить API не надо.");
+            return;
+        }
+
+        String question = inputField.getText().trim();
+        if (question.isEmpty()) {
+            return;
+        }
+
+        if (config == null) {
+            reloadConfig(false);
+        }
+
+        addChatBlock("You", question);
+        history.add(new AiChatMessage("user", question));
+        trimHistory();
+        inputField.setText("");
+
+        waitingForAi = true;
+        chatLines.add("AI: думаю...");
+
+        MinecraftClient client = MinecraftClient.getInstance();
+        String gameContext = GameContextBuilder.build(client);
+        List<AiChatMessage> requestHistory = List.copyOf(history);
+        MinecraftAiConfig requestConfig = config;
+
+        aiClient.askAsync(requestConfig, requestHistory, gameContext).thenAccept(answer -> {
+            MinecraftClient minecraftClient = MinecraftClient.getInstance();
+            minecraftClient.execute(() -> {
+                removeThinkingLine();
+                waitingForAi = false;
+                addChatBlock("AI", answer);
+                history.add(new AiChatMessage("assistant", answer));
+                trimHistory();
+            });
+        });
+    }
+
+    private void reloadConfig(boolean showMessage) {
+        try {
+            config = MinecraftAiConfig.loadOrCreate();
+            if (showMessage) {
+                addChatBlock("System", "Конфиг перезагружен: " + MinecraftAiConfig.getConfigPath());
+            }
+        } catch (IOException exception) {
+            config = new MinecraftAiConfig();
+            addChatBlock("System", "Не удалось загрузить config/minecraft_ai.json: " + exception.getMessage());
+        }
+    }
+
+    private void addChatBlock(String speaker, String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+
+        String normalized = text.replace("\r", "").trim();
+        String[] lines = normalized.split("\n");
+        boolean first = true;
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isBlank()) {
+                continue;
+            }
+
+            for (String part : splitLongLine(line, 95)) {
+                chatLines.add((first ? speaker + ": " : "   ") + part);
+                first = false;
+            }
+        }
+    }
+
+    private List<String> splitLongLine(String line, int maxChars) {
+        List<String> result = new ArrayList<>();
+        String remaining = line;
+
+        while (remaining.length() > maxChars) {
+            int splitAt = remaining.lastIndexOf(' ', maxChars);
+            if (splitAt < 25) {
+                splitAt = maxChars;
+            }
+            result.add(remaining.substring(0, splitAt).trim());
+            remaining = remaining.substring(splitAt).trim();
+        }
+
+        if (!remaining.isBlank()) {
+            result.add(remaining);
+        }
+        return result;
+    }
+
+    private void removeThinkingLine() {
+        int lastIndex = chatLines.size() - 1;
+        if (lastIndex >= 0 && chatLines.get(lastIndex).equals("AI: думаю...")) {
+            chatLines.remove(lastIndex);
+        }
+    }
+
+    private void trimHistory() {
+        int maxMessages = config == null ? 14 : Math.max(2, config.maxStoredMessages);
+        while (history.size() > maxMessages) {
+            history.remove(0);
+        }
+    }
+
+    private String trimToWidth(String text, int maxWidth) {
+        if (this.textRenderer.getWidth(text) <= maxWidth) {
+            return text;
+        }
+
+        String result = text;
+        while (result.length() > 3 && this.textRenderer.getWidth(result + "...") > maxWidth) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result + "...";
+    }
 }
