@@ -21,10 +21,10 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.2.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.12
+          gradle-version: 9.2.1
 
       - name: Build mod
         run: gradle build --no-daemon
@@ -34,3 +34,4 @@ jobs:
         with:
           name: minecraft-ai-fabric-1.21.11
           path: build/libs/*.jar
+          
